@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Local AI PDF Chapter Slicer</title>
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --panel-bg: #1e293b;
+            --text-color: #f8fafc;
+            --accent: #3b82f6;
+            --accent-hover: #2563eb;
+            --danger: #ef4444;
+            --success: #10b981;
+        }
+
+        body {
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        .container {
+            max-width: 900px;
+            width: 100%;
+            background-color: var(--panel-bg);
+            padding: 30px;
+            border-radius: 12px;
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.5);
+        }
+
+        h1 { margin-top: 0; text-align: center; }
+        p { color: #94a3b8; text-align: center; margin-bottom: 30px; }
+
+        .upload-area {
+            border: 2px dashed #475569;
+            border-radius: 8px;
+            padding: 40px;
+            text-align: center;
+            cursor: pointer;
+            transition: border-color 0.3s;
+        }
+
+        .upload-area:hover { border-color: var(--accent); }
+        input[type="file"] { display: none; }
+        
+        button {
+            background-color: var(--accent);
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 6px;
+            font-size: 16px;
+            cursor: pointer;
+            transition: background-color 0.2s;
+            margin: 5px;
+        }
+        button:hover:not(:disabled) { background-color: var(--accent-hover); }
+        button:disabled { background-color: #475569; cursor: not-allowed; }
+        button.danger { background-color: var(--danger); }
+        button.success { background-color: var(--success); }
+
+        .log-container {
+            margin-top: 20px;
+            background: #000;
+            padding: 15px;
+            border-radius: 6px;
+            font-family: monospace;
+            height: 150px;
+            overflow-y: auto;
+            color: #10b981;
+        }
+
+        .results-container {
+            margin-top: 20px;
+            display: none;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 10px;
+        }
+        th, td {
+            padding: 12px;
+            text-align: left;
+            border-bottom: 1px solid #334155;
+        }
+        th { background-color: #0f172a; }
+
+        .controls {
+            display: flex;
+            justify-content: space-between;
+            margin-top: 20px;
+            align-items: center;
+        }
+
+        .add-manual {
+            display: flex;
+            gap: 10px;
+        }
+        
+        input[type="number"] {
+            padding: 8px;
+            border-radius: 4px;
+            border: 1px solid #475569;
+            background: #0f172a;
+            color: white;
+            width: 100px;
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>AI PDF Chapter Slicer</h1>
+    <p>Upload a PDF. Local AI will scan it, find chapters, and slice it into separate files.<br>100% Free & Private. All processing happens in your browser.</p>
+
+    <div class="upload-area" id="drop-zone" onclick="document.getElementById('file-input').click()">
+        <h3>Click to Upload or Drag & Drop PDF</h3>
+        <input type="file" id="file-input" accept="application/pdf">
+    </div>
+
+    <div class="log-container" id="log-box">
+        > Awaiting PDF upload...
+    </div>
+
+    <div class="results-container" id="results-area">
+        <h3>Detected Chapters</h3>
+        <table id="chapter-table">
+            <thead>
+                <tr>
+                    <th>Start Page</th>
+                    <th>Detected Title</th>
+                    <th>Action</th>
+                </tr>
+            </thead>
+            <tbody>
+                <!-- Rows injected via JS -->
+            </tbody>
+        </table>
+
+        <div class="controls">
+            <div class="add-manual">
+                <input type="number" id="manual-page" placeholder="Page #">
+                <button onclick="addManualChapter()">Add Split Point</button>
+            </div>
+            <button class="success" id="slice-btn" onclick="sliceAndDownload()">Slice & Download ZIP</button>
+        </div>
+    </div>
+</div>
+
+<!-- Libraries -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+
+<!-- Main Logic -->
+<script type="module">
+    import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.1';
+    
+    // Configure AI environment to fetch models directly from HF Hub to the browser cache
+    env.allowLocalModels = false;
+    
+    // Configure PDF.js worker
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+    // State Variables
+    let originalPdfBytes = null;
+    let totalPages = 0;
+    let detectedChapters = []; // Array of { page: number, title: string }
+
+    // UI Elements
+    const logBox = document.getElementById('log-box');
+    const fileInput = document.getElementById('file-input');
+    const resultsArea = document.getElementById('results-area');
+    const chapterTableBody = document.querySelector('#chapter-table tbody');
+    const dropZone = document.getElementById('drop-zone');
+
+    function log(msg) {
+        logBox.innerHTML += `<br>> ${msg}`;
+        logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    // File Handlers
+    fileInput.addEventListener('change', (e) => handleFile(e.target.files[0]));
+    dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropZone.style.borderColor = '#3b82f6'; });
+    dropZone.addEventListener('dragleave', () => { dropZone.style.borderColor = '#475569'; });
+    dropZone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropZone.style.borderColor = '#475569';
+        if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+    });
+
+    async function handleFile(file) {
+        if (!file || file.type !== 'application/pdf') return alert("Please upload a valid PDF.");
+        log(`Loaded ${file.name}. Reading file buffer...`);
+        
+        resultsArea.style.display = 'none';
+        detectedChapters = [];
+        originalPdfBytes = await file.arrayBuffer();
+        
+        await processPDF(originalPdfBytes);
+    }
+
+    async function processPDF(buffer) {
+        try {
+            log("Parsing PDF structure... (This may take a moment for large books)");
+            const loadingTask = pdfjsLib.getDocument({ data: buffer });
+            const pdf = await loadingTask.promise;
+            totalPages = pdf.numPages;
+            log(`PDF parsed successfully. Total Pages: ${totalPages}`);
+
+            log("Downloading/Loading AI model... (Around 50MB, cached after 1st time)");
+            // We use a lightweight zero-shot classifier to verify headings
+            const classifier = await pipeline('zero-shot-classification', 'Xenova/mobilebert-uncased-mnli');
+            log("AI Model loaded! Scanning pages for chapters...");
+
+            // First page is always assumed to be the start
+            detectedChapters.push({ page: 1, title: "Start / Cover" });
+
+            // Extract text and find candidates
+            for (let i = 1; i <= totalPages; i++) {
+                // Yield to UI thread to prevent browser freezing
+                await new Promise(r => setTimeout(r, 10)); 
+
+                const page = await pdf.getPage(i);
+                const textContent = await page.getTextContent();
+                
+                // Group text by Y coordinate to form lines
+                let lineMap = {};
+                textContent.items.forEach(item => {
+                    const y = Math.round(item.transform[5]); // Y coordinate
+                    if (!lineMap[y]) lineMap[y] = [];
+                    lineMap[y].push(item.str);
+                });
+
+                let lines = Object.values(lineMap).map(arr => arr.join(' ').trim()).filter(l => l.length > 0);
+
+                // Heuristic: Check the first few lines of a page for potential chapter titles
+                // Usually chapters are at the top half of the page, isolated.
+                for (let j = 0; j < Math.min(lines.length, 5); j++) {
+                    let line = lines[j];
+                    
+                    // Pre-filter: Chapter titles are usually short, between 4 and 60 characters
+                    if (line.length > 3 && line.length < 60) {
+                        
+                        // Heuristic fast-path: If it explicitly says "Chapter", skip AI, just accept it
+                        if (/^(chapter|part|book)\s*\d+/i.test(line)) {
+                            detectedChapters.push({ page: i, title: line });
+                            log(`Found chapter explicitly: ${line} (Page ${i})`);
+                            break; 
+                        }
+
+                        // AI Verification path: If it looks like a heading, ask the AI
+                        // Check if it's mostly capitalized or Title Cased
+                        if (line === line.toUpperCase() || /^[A-Z0-9]/.test(line)) {
+                            
+                            // Ask AI if this text represents a "chapter title" or "regular text"
+                            const output = await classifier(line, ['chapter title', 'paragraph text']);
+                            
+                            if (output.labels[0] === 'chapter title' && output.scores[0] > 0.6) {
+                                detectedChapters.push({ page: i, title: line });
+                                log(`AI verified chapter: ${line} (Page ${i})`);
+                                break; // Found the chapter for this page, move to next page
+                            }
+                        }
+                    }
+                }
+                
+                if (i % 20 === 0) log(`Scanned ${i} / ${totalPages} pages...`);
+            }
+
+            log("Scan complete. Review results below.");
+            renderTable();
+            resultsArea.style.display = 'block';
+
+        } catch (err) {
+            log(`ERROR: ${err.message}`);
+            console.error(err);
+        }
+    }
+
+    function renderTable() {
+        // Sort by page number
+        detectedChapters.sort((a, b) => a.page - b.page);
+        chapterTableBody.innerHTML = '';
+        
+        detectedChapters.forEach((ch, index) => {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td>Page ${ch.page}</td>
+                <td>${ch.title}</td>
+                <td>
+                    ${index !== 0 ? `<button class="danger" onclick="removeChapter(${index})">Remove</button>` : '<em>Required</em>'}
+                </td>
+            `;
+            chapterTableBody.appendChild(tr);
+        });
+    }
+
+    window.removeChapter = function(index) {
+        detectedChapters.splice(index, 1);
+        renderTable();
+    }
+
+    window.addManualChapter = function() {
+        const pageNum = parseInt(document.getElementById('manual-page').value);
+        if (pageNum > 0 && pageNum <= totalPages) {
+            if (!detectedChapters.find(c => c.page === pageNum)) {
+                detectedChapters.push({ page: pageNum, title: `Manual Split (Page ${pageNum})` });
+                renderTable();
+                document.getElementById('manual-page').value = '';
+            } else {
+                alert("Split point already exists on this page.");
+            }
+        } else {
+            alert(`Please enter a valid page number between 1 and ${totalPages}`);
+        }
+    }
+
+    window.sliceAndDownload = async function() {
+        try {
+            const btn = document.getElementById('slice-btn');
+            btn.disabled = true;
+            btn.innerText = "Slicing PDF... Please wait.";
+            
+            log("Initializing PDF tools...");
+            const { PDFDocument } = PDFLib;
+            const sourcePdf = await PDFDocument.load(originalPdfBytes);
+            const zip = new JSZip();
+
+            detectedChapters.sort((a, b) => a.page - b.page);
+
+            for (let i = 0; i < detectedChapters.length; i++) {
+                const startPage = detectedChapters[i].page - 1; // PDF-lib is 0-indexed
+                const endPage = (i + 1 < detectedChapters.length) 
+                                ? detectedChapters[i + 1].page - 2 
+                                : totalPages - 1;
+
+                if (startPage > endPage) continue;
+
+                log(`Extracting ${detectedChapters[i].title} (Pages ${startPage+1} to ${endPage+1})...`);
+                
+                const newPdf = await PDFDocument.create();
+                const pagesToCopy = Array.from({ length: endPage - startPage + 1 }, (_, k) => startPage + k);
+                
+                const copiedPages = await newPdf.copyPages(sourcePdf, pagesToCopy);
+                copiedPages.forEach(page => newPdf.addPage(page));
+
+                const pdfBytes = await newPdf.save();
+                
+                // Sanitize file name
+                const safeTitle = detectedChapters[i].title.replace(/[^a-zA-Z0-9 ]/g, "").substring(0, 30);
+                const fileName = `${String(i+1).padStart(2, '0')} - ${safeTitle}.pdf`;
+                
+                zip.file(fileName, pdfBytes);
+            }
+
+            log("Zipping files...");
+            const zipBlob = await zip.generateAsync({ type: "blob" });
+            
+            log("Downloading ZIP...");
+            const downloadUrl = URL.createObjectURL(zipBlob);
+            const a = document.createElement("a");
+            a.href = downloadUrl;
+            a.download = "Sliced_Chapters.zip";
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(downloadUrl);
+            
+            log("Done! Process complete.");
+            btn.disabled = false;
+            btn.innerText = "Slice & Download ZIP";
+
+        } catch (err) {
+            log(`ERROR: ${err.message}`);
+            console.error(err);
+            document.getElementById('slice-btn').disabled = false;
+        }
+    }
+</script>
+
+</body>
+</html>
